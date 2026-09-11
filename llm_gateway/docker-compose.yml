@@ -1,0 +1,82 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: gateway_postgres
+    restart: "no"
+    environment:
+      POSTGRES_USER: rafael
+      POSTGRES_PASSWORD: gateway_password
+      POSTGRES_DB: llm_gateway_db
+    ports:
+      - "5435:5432"
+    volumes:
+      - postgres_gateway_data:/var/lib/postgresql/data
+    networks:
+      - gateway_network
+
+  redis:
+    image: redis:7-alpine
+    container_name: gateway_redis
+    restart: "no"
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_gateway_data:/data
+    networks:
+      - gateway_network
+
+  gateway:
+    build: .
+    container_name: gateway_api
+    restart: "no"
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://rafael:gateway_password@postgres:5432/llm_gateway_db
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8001:8000"
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - gateway_network
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: gateway_prometheus
+    restart: "no"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - gateway_network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: gateway_grafana
+    restart: "no"
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_USER=admin
+    volumes:
+      - grafana_gateway_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    networks:
+      - gateway_network
+
+volumes:
+  postgres_gateway_data:
+  redis_gateway_data:
+  grafana_gateway_data:
+
+networks:
+  gateway_network:
+    driver: bridge

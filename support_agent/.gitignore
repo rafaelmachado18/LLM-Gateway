@@ -1,0 +1,7 @@
+.env
+uploads/
+postgres_data/
+qdrant_storage/
+__pycache__/
+*.pyc
+.venv/

@@ -1,0 +1,23 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+!.env.example
+
+# Dados locais e volumes
+**/uploads/
+**/postgres_data/
+**/qdrant_storage/
+**/grafana_gateway_data/
+
+# Arquivos do Windows / IDE
+*:Zone.Identifier
+.idea/
+.vscode/
+*.swp
+
+# Guia de terceiros (não é o projeto)
+BASWE__15_AI_Engineering_Projects_Guide.docx.pdf
+BASWE__15_AI_Engineering_Projects_Guide.docx.pdf:Zone.Identifier

@@ -1,0 +1,22 @@
+services:
+  # motor de busca vetorial -> biblioteca
+  vector-db:
+    image: qdrant/qdrant:latest
+    container_name: qdrant-container
+    ports:
+      - "6333:6333"
+    volumes:
+      - ./qdrant_storage:/qdrant/storage:z
+
+  # banco de dados relacional -> memória das conversas
+  relational-db:
+    image: postgres:16
+    container_name: postgres-container
+    environment:
+      POSTGRES_USER: rafael
+      POSTGRES_PASSWORD: 123
+      POSTGRES_DB: agent_memory
+    ports:
+      - "5433:5432"
+    volumes:
+      - ./postgres_data:/var/lib/postgresql/data
