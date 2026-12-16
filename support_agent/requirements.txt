@@ -8,9 +8,9 @@ python-multipart==0.0.27
 python-dotenv==1.2.2
 PyMuPDF==1.27.2.3
 langchain-text-splitters==1.1.2
-google-genai==2.0.0
 qdrant-client==1.19.0
 SQLAlchemy==2.0.52
 psycopg2-binary==2.9.12
 anyio==4.13.0
 httpx==0.28.1
+prometheus-fastapi-instrumentator==7.1.0

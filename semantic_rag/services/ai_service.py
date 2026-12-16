@@ -1,62 +1,72 @@
-import os
-from google import genai
-import time
-from google.genai import types 
-from dotenv import load_dotenv
-import asyncio 
+import asyncio
+import httpx
 
-load_dotenv()
+from config import settings
 
-client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
 
-async def gerar_embeddings(textos: list[str]): 
-    todos_vetores = []
-    tamanho_lote = 100 
-    
-    for i in range(0, len(textos), tamanho_lote):
-        lote_atual = textos[i : i + tamanho_lote]
-        
-        # Chamada para o embedding do gemini
-        res = client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=lote_atual,
-            config=types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT")
-        )
-        
-        todos_vetores.extend([item.values for item in res.embeddings])
-        print(f"Lote salvo: {len(todos_vetores)} de {len(textos)} chunks...")
-        
-        if i + tamanho_lote < len(textos):
-           
-            await asyncio.sleep(10) 
-                
+def _gateway_headers() -> dict[str, str]:
+    return {"x-api-key": settings.GATEWAY_API_KEY}
+
+
+async def gerar_embeddings(
+    textos: list[str],
+    task_type: str = "RETRIEVAL_DOCUMENT",
+) -> list[list[float]]:
+    """Gera embeddings obrigatoriamente através do LLM Gateway."""
+    todos_vetores: list[list[float]] = []
+    tamanho_lote = 100
+
+    async with httpx.AsyncClient(base_url=settings.GATEWAY_URL, timeout=60.0) as client:
+        for i in range(0, len(textos), tamanho_lote):
+            lote_atual = textos[i : i + tamanho_lote]
+            res = await client.post(
+                "/v1/embeddings",
+                headers=_gateway_headers(),
+                json={
+                    "input": lote_atual,
+                    "model": settings.EMBEDDING_MODEL,
+                    "provider": settings.LLM_PROVIDER,
+                    "task_type": task_type,
+                },
+            )
+            res.raise_for_status()
+            payload = res.json()
+            todos_vetores.extend(payload["embeddings"])
+
+            if i + tamanho_lote < len(textos):
+                await asyncio.sleep(1)
+
     return todos_vetores
 
-def gerar_resposta_com_contexto(pergunta: str, contexto: str):
-    
-    #Recebe os trechos do livro recuperados do banco e a pergunta do usuário,e pede para o Gemini formular uma resposta baseada SOMENTE nesses trechos.
-    
-    prompt = f"""
-    Você é um assistente especialista Sua missão é responder à pergunta do usuário baseando-se ESTRITAMENTE nos trechos de contexto fornecidos abaixo.
-    
-    Regras:
-    1. Se a resposta não estiver contida nos trechos, diga: "Não encontrei essa informação no texto fornecido."
-    2. Não invente informações fora do contexto.
-    3. Responda de forma clara e direta.
-    
-    CONTEXTO RECUPERADO DO LIVRO:
-    {contexto}
-    
-    PERGUNTA DO USUÁRIO: 
-    {pergunta}
-    """
-    
-    try:
-        # Chamada para o llm padrão do gemini, não é mais embedding
-        res = client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=prompt
+
+async def gerar_resposta_com_contexto(pergunta: str, contexto: str) -> str:
+    """Envia contexto e pergunta para o LLM Gateway gerar resposta fundamentada."""
+    system_prompt = (
+        "Você é um assistente especialista. Sua missão é responder à pergunta do usuário "
+        "baseando-se ESTRITAMENTE nos trechos de contexto fornecidos abaixo.\n"
+        "Regras:\n"
+        '1. Se a resposta não estiver contida nos trechos, diga: "Não encontrei essa informação no texto fornecido."\n'
+        "2. Não invente informações fora do contexto.\n"
+        "3. Responda de forma clara e direta."
+    )
+    user_prompt = (
+        f"CONTEXTO RECUPERADO DO DOCUMENTO:\n{contexto}\n\n"
+        f"PERGUNTA DO USUÁRIO:\n{pergunta}"
+    )
+
+    async with httpx.AsyncClient(base_url=settings.GATEWAY_URL, timeout=60.0) as client:
+        res = await client.post(
+            "/v1/completions",
+            headers=_gateway_headers(),
+            json={
+                "provider": settings.LLM_PROVIDER,
+                "model": settings.LLM_MODEL,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.2,
+            },
         )
-        return res.text
-    except Exception as e:
-        raise Exception(f"Erro no motor Gemini ao gerar resposta: {str(e)}")
+        res.raise_for_status()
+        return res.json()["content"]

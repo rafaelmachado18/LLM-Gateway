@@ -110,6 +110,7 @@ async def create_completion(
         api_key=api_key.key,
         rate_limiter=rate_limiter,
         estimated_tokens=estimated_tokens,
+        max_tokens=api_key.max_tokens,
     )
 
     try:
@@ -126,7 +127,8 @@ async def create_completion(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro interno no provedor: {str(e)}") from e
+        print(f"[GATEWAY ERRO] /v1/completions: {e}")
+        raise HTTPException(status_code=500, detail="Erro interno no provedor.") from e
 
 
 @app.post("/v1/embeddings", response_model=EmbeddingResponse)
@@ -151,6 +153,7 @@ async def create_embeddings(
         api_key=api_key.key,
         rate_limiter=rate_limiter,
         estimated_tokens=estimated_tokens,
+        max_tokens=api_key.max_tokens,
     )
     try:
         vetores, prompt_tokens, cost = await gateway.process_embeddings(
@@ -169,4 +172,5 @@ async def create_embeddings(
         await rate_limiter.refund(api_key.key, estimated_tokens, api_key.max_tokens)
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        print(f"[GATEWAY ERRO] /v1/embeddings: {e}")
+        raise HTTPException(status_code=500, detail="Erro interno ao gerar embeddings.") from e

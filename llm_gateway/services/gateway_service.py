@@ -17,11 +17,19 @@ MODELOS_PADRAO = {
 
 
 class GatewayService:
-    def __init__(self, db: Session, api_key: str, rate_limiter=None, estimated_tokens: int = 0):
+    def __init__(
+        self,
+        db: Session,
+        api_key: str,
+        rate_limiter=None,
+        estimated_tokens: int = 0,
+        max_tokens: int | None = None,
+    ):
         self.db = db
         self.api_key = api_key
         self.rate_limiter = rate_limiter
         self.estimated_tokens = estimated_tokens
+        self.max_tokens = max_tokens
         self.providers = {"mock": MockProvider()}
 
         if settings.GEMINI_API_KEY:
@@ -90,7 +98,7 @@ class GatewayService:
 
     async def _estornar(self):
         if self.rate_limiter and self.estimated_tokens:
-            await self.rate_limiter.refund(self.api_key, self.estimated_tokens)
+            await self.rate_limiter.refund(self.api_key, self.estimated_tokens, self.max_tokens)
 
     async def process_request(self, request: UnifiedRequest) -> UnifiedResponse:
         cadeia = self._cadeia(request.provider)

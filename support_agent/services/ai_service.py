@@ -1,41 +1,48 @@
-from google import genai
-from google.genai import types
 import asyncio
+import httpx
 
 from config import settings
 
-client = genai.Client(api_key=settings.GOOGLE_API_KEY)
+
+def _gateway_headers() -> dict[str, str]:
+    return {"x-api-key": settings.GATEWAY_API_KEY}
 
 
 async def gerar_embeddings(textos: list[str], task_type: str = "RETRIEVAL_DOCUMENT"):
     """
-    Gera vetores para o Qdrant.
+    Gera vetores para o Qdrant via LLM Gateway.
     Use RETRIEVAL_DOCUMENT na ingestão e RETRIEVAL_QUERY na pergunta.
     """
     todos_vetores = []
     tamanho_lote = 100
 
-    for i in range(0, len(textos), tamanho_lote):
-        lote_atual = textos[i : i + tamanho_lote]
+    async with httpx.AsyncClient(base_url=settings.GATEWAY_URL, timeout=60.0) as client:
+        for i in range(0, len(textos), tamanho_lote):
+            lote_atual = textos[i : i + tamanho_lote]
 
-        res = await client.aio.models.embed_content(
-            model="gemini-embedding-001",
-            contents=lote_atual,
-            config=types.EmbedContentConfig(task_type=task_type),
-        )
+            res = await client.post(
+                "/v1/embeddings",
+                headers=_gateway_headers(),
+                json={
+                    "input": lote_atual,
+                    "model": settings.EMBEDDING_MODEL,
+                    "provider": settings.LLM_PROVIDER,
+                    "task_type": task_type,
+                },
+            )
+            res.raise_for_status()
+            payload = res.json()
+            todos_vetores.extend(payload["embeddings"])
 
-        todos_vetores.extend([item.values for item in res.embeddings])
-        print(f"Lote salvo: {len(todos_vetores)} de {len(textos)} chunks...")
-
-        if i + tamanho_lote < len(textos):
-            await asyncio.sleep(10)
+            if i + tamanho_lote < len(textos):
+                await asyncio.sleep(1)
 
     return todos_vetores
 
 
 async def classificar_intencao(pergunta: str, historico_formatado: str) -> str:
     """
-    Roteador de intenção. Retorna "BUSCA" ou "CHAT".
+    Roteador de intenção via LLM Gateway. Retorna "BUSCA" ou "CHAT".
     """
     prompt = f"""
     Você é um roteador de sistema. Analise a PERGUNTA do usuário e o HISTÓRICO da conversa.
@@ -50,12 +57,19 @@ async def classificar_intencao(pergunta: str, historico_formatado: str) -> str:
     """
 
     try:
-        res = await client.aio.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.0),
-        )
-        intencao = (res.text or "").strip().upper()
+        async with httpx.AsyncClient(base_url=settings.GATEWAY_URL, timeout=30.0) as client:
+            res = await client.post(
+                "/v1/completions",
+                headers=_gateway_headers(),
+                json={
+                    "provider": settings.LLM_PROVIDER,
+                    "model": settings.LLM_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.0,
+                },
+            )
+            res.raise_for_status()
+            intencao = (res.json().get("content") or "").strip().upper()
 
         if intencao not in ["BUSCA", "CHAT"]:
             return "BUSCA"
@@ -63,7 +77,7 @@ async def classificar_intencao(pergunta: str, historico_formatado: str) -> str:
         return intencao
 
     except Exception as e:
-        print(f"Erro no roteador, assumindo BUSCA por segurança: {str(e)}")
+        print(f"Erro no roteador via gateway, assumindo BUSCA por segurança: {str(e)}")
         return "BUSCA"
 
 
@@ -75,7 +89,7 @@ async def gerar_resposta_agente(
     busca_sem_fontes: bool = False,
 ) -> str:
     """
-    Gera a resposta final da IA com memória de curto prazo (Postgres)
+    Gera a resposta final da IA via LLM Gateway com memória de curto prazo (Postgres)
     e conhecimento técnico de longo prazo (Qdrant).
     """
     instrucao_contexto = ""
@@ -98,7 +112,7 @@ async def gerar_resposta_agente(
     if user_name:
         instrucao_usuario = f"O nome do usuário é {user_name}. Trate-o pelo nome quando for natural."
 
-    prompt = f"""
+    system_prompt = f"""
     Você é um assistente de suporte técnico prestativo, educado e inteligente.
     Sua missão é ajudar o usuário respondendo suas dúvidas e mantendo um diálogo natural.
     {instrucao_usuario}
@@ -107,7 +121,9 @@ async def gerar_resposta_agente(
     1. Leve sempre em consideração o HISTÓRICO DA CONVERSA para não se repetir, manter o contexto e saber de quem você está falando.
     2. Se houver INFORMAÇÃO TÉCNICA fornecida abaixo, priorize-a e cite arquivo/página.
     3. Se não houver informação técnica, aja naturalmente em saudações; em pergunta técnica, admita a falta na base.
+    """
 
+    user_prompt = f"""
     HISTÓRICO DA CONVERSA:
     {historico_formatado}
 
@@ -117,11 +133,19 @@ async def gerar_resposta_agente(
     {pergunta}
     """
 
-    try:
-        res = await client.aio.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
+    async with httpx.AsyncClient(base_url=settings.GATEWAY_URL, timeout=60.0) as client:
+        res = await client.post(
+            "/v1/completions",
+            headers=_gateway_headers(),
+            json={
+                "provider": settings.LLM_PROVIDER,
+                "model": settings.LLM_MODEL,
+                "messages": [
+                    {"role": "system", "content": system_prompt.strip()},
+                    {"role": "user", "content": user_prompt.strip()},
+                ],
+                "temperature": 0.4,
+            },
         )
-        return res.text
-    except Exception as e:
-        raise Exception(f"Erro no motor Gemini ao gerar resposta: {str(e)}")
+        res.raise_for_status()
+        return res.json()["content"]

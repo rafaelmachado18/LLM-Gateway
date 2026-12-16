@@ -1,13 +1,16 @@
 import os
+import re
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, UploadFile, File, Depends, HTTPException
 from pydantic import BaseModel, Field
+from prometheus_fastapi_instrumentator import Instrumentator
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from config import settings
-from services.pdf_service import processar_pdf
+from services.pdf_service import processar_pdf, resolve_safe_upload_path
 from services.ai_service import gerar_embeddings
 from database.qdrant_dao import (
     inicializar_banco,
@@ -19,6 +22,8 @@ from database.qdrant_dao import (
 from services.agent_service import SupportAgent
 from database.database import get_db
 from database import models, database
+
+SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
 @asynccontextmanager
@@ -37,18 +42,28 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Support Agent", version="1.2", lifespan=lifespan)
+app = FastAPI(title="Support Agent", version="1.3", lifespan=lifespan)
+Instrumentator().instrument(app).expose(app)
 
 
 class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1)
-    user_name: str | None = None
+    message: str = Field(..., min_length=1, max_length=10_000)
+    user_name: str | None = Field(default=None, max_length=100)
 
 
 class RetrieveRequest(BaseModel):
-    query: str = Field(..., min_length=1)
+    query: str = Field(..., min_length=1, max_length=10_000)
     limite: int | None = Field(default=None, ge=1, le=20)
     score_threshold: float | None = Field(default=None, ge=0, le=1)
+
+
+def _validar_session_id(session_id: str) -> str:
+    if not SESSION_ID_RE.match(session_id):
+        raise HTTPException(
+            status_code=400,
+            detail="session_id inválido. Use apenas letras, números, '_' ou '-' (1 a 64 caracteres).",
+        )
+    return session_id
 
 
 @app.get("/")
@@ -57,11 +72,12 @@ async def root():
 
 
 @app.get("/health")
-def health_check(db: Session = Depends(get_db)):
+async def health_check(db: Session = Depends(get_db)):
     resultado = {
         "status": "healthy",
         "postgres": "disconnected",
         "qdrant": "disconnected",
+        "gateway": "unreachable",
         "collection": NOME_COLECAO,
     }
 
@@ -80,15 +96,25 @@ def health_check(db: Session = Depends(get_db)):
         resultado["status"] = "unhealthy"
         resultado["qdrant_error"] = str(e)
 
+    try:
+        async with httpx.AsyncClient(base_url=settings.GATEWAY_URL, timeout=3.0) as client:
+            res = await client.get("/health")
+            if res.status_code == 200:
+                resultado["gateway"] = "reachable"
+            else:
+                resultado["status"] = "unhealthy"
+    except Exception as e:
+        resultado["status"] = "unhealthy"
+        resultado["gateway_error"] = str(e)
+
     return resultado
 
 
 @app.post("/upload")
 async def upload_pdf(file: UploadFile = File(...)):
-    nome = os.path.basename(file.filename or "documento.pdf")
-    file_path = os.path.join("uploads", nome)
     try:
-        chunks = await processar_pdf(file, file_path)
+        _, safe_path = resolve_safe_upload_path("uploads", file.filename)
+        chunks = await processar_pdf(file, safe_path)
         vetores = await gerar_embeddings(
             [chunk["texto"] for chunk in chunks],
             task_type="RETRIEVAL_DOCUMENT",
@@ -103,8 +129,12 @@ async def upload_pdf(file: UploadFile = File(...)):
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except httpx.HTTPError as e:
+        print(f"[SUPPORT_AGENT ERRO] Falha ao comunicar com LLM Gateway: {e}")
+        raise HTTPException(status_code=502, detail="Falha ao comunicar com o LLM Gateway.") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        print(f"[SUPPORT_AGENT ERRO] /upload: {e}")
+        raise HTTPException(status_code=500, detail="Erro interno ao processar upload.") from e
 
 
 @app.post("/retrieve")
@@ -125,19 +155,34 @@ async def retrieve_endpoint(req: RetrieveRequest):
             else settings.SCORE_THRESHOLD,
             "fontes": fontes,
         }
+    except httpx.HTTPError as e:
+        print(f"[SUPPORT_AGENT ERRO] Falha ao comunicar com LLM Gateway: {e}")
+        raise HTTPException(status_code=502, detail="Falha ao comunicar com o LLM Gateway.") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        print(f"[SUPPORT_AGENT ERRO] /retrieve: {e}")
+        raise HTTPException(status_code=500, detail="Erro interno na busca semântica.") from e
 
 
 @app.post("/chat/{session_id}")
 async def chat_endpoint(session_id: str, req: ChatRequest, db: Session = Depends(get_db)):
-    agente = SupportAgent(db, session_id)
-    resultado = await agente.processar_pergunta(req.message, user_name=req.user_name)
-    return {
-        "session_id": session_id,
-        "user_name": resultado["user_name"],
-        "intencao": resultado["intencao"],
-        "usou_rag": resultado["usou_rag"],
-        "fontes": resultado["fontes"],
-        "resposta": resultado["resposta"],
-    }
+    _validar_session_id(session_id)
+    if not req.message.strip():
+        raise HTTPException(status_code=400, detail="Mensagem não pode ser vazia.")
+
+    try:
+        agente = SupportAgent(db, session_id)
+        resultado = await agente.processar_pergunta(req.message, user_name=req.user_name)
+        return {
+            "session_id": session_id,
+            "user_name": resultado["user_name"],
+            "intencao": resultado["intencao"],
+            "usou_rag": resultado["usou_rag"],
+            "fontes": resultado["fontes"],
+            "resposta": resultado["resposta"],
+        }
+    except httpx.HTTPError as e:
+        print(f"[SUPPORT_AGENT ERRO] Falha ao comunicar com LLM Gateway: {e}")
+        raise HTTPException(status_code=502, detail="Falha ao comunicar com o LLM Gateway.") from e
+    except Exception as e:
+        print(f"[SUPPORT_AGENT ERRO] /chat: {e}")
+        raise HTTPException(status_code=500, detail="Erro interno ao processar atendimento.") from e

@@ -1,0 +1,132 @@
+services:
+  # ==========================================
+  # Infraestrutura Compartilhada
+  # ==========================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai_platform_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rafael}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-platform_password}
+      POSTGRES_DB: llm_gateway_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_platform_data:/var/lib/postgresql/data
+      - ./infra/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    networks:
+      - ai_platform_network
+
+  redis:
+    image: redis:7-alpine
+    container_name: ai_platform_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_platform_data:/data
+    networks:
+      - ai_platform_network
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: ai_platform_qdrant
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_platform_data:/qdrant/storage
+    networks:
+      - ai_platform_network
+
+  # ==========================================
+  # Microsserviços de IA
+  # ==========================================
+  llm_gateway:
+    build: ./llm_gateway
+    container_name: ai_platform_gateway
+    env_file: .env
+    environment:
+      DATABASE_URL: ${GATEWAY_DATABASE_URL:-postgresql://rafael:platform_password@postgres:5432/llm_gateway_db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - ai_platform_network
+
+  semantic_rag:
+    build: ./semantic_rag
+    container_name: ai_platform_rag
+    env_file: .env
+    environment:
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      GATEWAY_URL: ${GATEWAY_URL:-http://llm_gateway:8000}
+      GATEWAY_API_KEY: ${BOOTSTRAP_DEV_KEY:-dev-local}
+    ports:
+      - "8001:8000"
+    depends_on:
+      - qdrant
+      - llm_gateway
+    networks:
+      - ai_platform_network
+
+  support_agent:
+    build: ./support_agent
+    container_name: ai_platform_agent
+    env_file: .env
+    environment:
+      DATABASE_URL: ${AGENT_DATABASE_URL:-postgresql://rafael:platform_password@postgres:5432/agent_memory}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      GATEWAY_URL: ${GATEWAY_URL:-http://llm_gateway:8000}
+      GATEWAY_API_KEY: ${BOOTSTRAP_SUPPORT_KEY:-support-agent}
+      RAG_URL: ${RAG_URL:-http://semantic_rag:8000}
+    ports:
+      - "8002:8000"
+    depends_on:
+      - postgres
+      - qdrant
+      - llm_gateway
+      - semantic_rag
+    networks:
+      - ai_platform_network
+
+  # ==========================================
+  # Observabilidade
+  # ==========================================
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ai_platform_prometheus
+    volumes:
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    networks:
+      - ai_platform_network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ai_platform_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana_platform_data:/var/lib/grafana
+      - ./llm_gateway/grafana/provisioning:/etc/grafana/provisioning
+      - ./llm_gateway/grafana/dashboards:/var/lib/grafana/dashboards
+    depends_on:
+      - prometheus
+    networks:
+      - ai_platform_network
+
+volumes:
+  postgres_platform_data:
+  redis_platform_data:
+  qdrant_platform_data:
+  grafana_platform_data:
+
+networks:
+  ai_platform_network:
+    driver: bridge
